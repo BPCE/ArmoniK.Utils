@@ -322,6 +322,7 @@ public static class EnumerableExt
   /// <param name="cancellationToken">
   ///   Token given to the underlying enumerator of <paramref name="source" />. It is the only token that can cancel a
   ///   read pending on the source: a token given to an enumeration of the result is only checked between its steps.
+  ///   To be able to interrupt a read blocked on the source (e.g. on an empty channel), pass the token here.
   /// </param>
   /// <typeparam name="T">Type of the elements</typeparam>
   /// <returns>An <see cref="AsyncPeekable{T}" /> that must be disposed</returns>

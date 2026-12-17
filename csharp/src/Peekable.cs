@@ -54,7 +54,8 @@ namespace ArmoniK.Utils;
 ///   <para>
 ///     The <see cref="Peekable{T}" /> owns the source: disposing it releases the source, whereas disposing its
 ///     enumerators does not. The source is also released as soon as it is exhausted.
-///     Once disposed, any operation throws <see cref="ObjectDisposedException" />.
+///     Once disposed, peeks and enumeration steps throw <see cref="ObjectDisposedException" />, unless they throw
+///     first for an invalid argument.
 ///   </para>
 ///   <para>
 ///     This class is not thread-safe.

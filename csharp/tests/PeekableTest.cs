@@ -914,23 +914,68 @@ public class PeekableTest
   }
 
   [Test]
-  public void MoveNextCancelledReturnsCancelledTask()
+  public async Task CancelledEnumerationReturnsCancelledTasks()
   {
     var source = new TrackedSource(5)
                  {
                    Synchronous = true,
                  };
-    var       peekable = source.AsPeekableAsync();
-    using var cts      = new CancellationTokenSource();
+    await using var peekable = source.AsPeekableAsync();
+    using var       cts      = new CancellationTokenSource();
     cts.Cancel();
+    var enumerator = peekable.GetAsyncEnumerator(cts.Token);
 
-    var moveNext = CallWithoutThrowing(() => peekable.GetAsyncEnumerator(cts.Token)
-                                                     .MoveNextAsync()
-                                                     .AsTask());
-    Assert.That(moveNext.IsCanceled,
-                Is.True);
+    // Steps and peeks of the cancelled enumeration are cancelled, without reading the source
+    foreach (var operation in new Func<Task>[]
+                              {
+                                () => enumerator.MoveNextAsync()
+                                                .AsTask(),
+                                () => enumerator.PeekAsync()
+                                                .AsTask(),
+                                () => enumerator.PeekAsync(3)
+                                                .AsTask(),
+                                () => enumerator.TryPeekAsync()
+                                                .AsTask(),
+                              })
+    {
+      Assert.That(CallWithoutThrowing(operation)
+                    .IsCanceled,
+                  Is.True);
+    }
+
     Assert.That(source.MoveNextCalls,
                 Is.Zero);
+
+    // The peekable itself is not cancelled
+    Assert.That(await peekable.PeekAsync()
+                              .ConfigureAwait(false),
+                Is.EqualTo(0));
+  }
+
+  [Test]
+  public async Task DisposalDuringPendingReadAsync([Values] bool peekMany)
+  {
+    // Not supported, as there must be at most one pending operation, but reported as ObjectDisposedException
+    var gate     = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var source   = new GatedSource(gate.Task);
+    var peekable = source.AsPeekableAsync();
+
+    Task peek = peekMany
+                  ? peekable.PeekAsync(2)
+                            .AsTask()
+                  : peekable.PeekAsync()
+                            .AsTask();
+    Assert.That(peek.IsCompleted,
+                Is.False);
+
+    await peekable.DisposeAsync()
+                  .ConfigureAwait(false);
+    Assert.That(source.Disposed,
+                Is.True);
+
+    gate.SetResult(true);
+    Assert.That(async () => await peek.ConfigureAwait(false),
+                Throws.InstanceOf<ObjectDisposedException>());
   }
 
   [Test]
@@ -1124,6 +1169,37 @@ public class PeekableTest
     }
 
     return list;
+  }
+
+  /// <summary>
+  ///   Infinite source of integers whose reads complete once the gate is open
+  /// </summary>
+  private sealed class GatedSource : IAsyncEnumerable<int>, IAsyncEnumerator<int>
+  {
+    private readonly Task gate_;
+
+    public GatedSource(Task gate)
+      => gate_ = gate;
+
+    public bool Disposed { get; private set; }
+
+    public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+      => this;
+
+    public int Current { get; private set; } = -1;
+
+    public async ValueTask<bool> MoveNextAsync()
+    {
+      await gate_.ConfigureAwait(false);
+      Current++;
+      return true;
+    }
+
+    public ValueTask DisposeAsync()
+    {
+      Disposed = true;
+      return default;
+    }
   }
 
   /// <summary>

@@ -54,7 +54,8 @@ namespace ArmoniK.Utils;
 ///   <para>
 ///     The <see cref="AsyncPeekable{T}" /> owns the source: disposing it releases the source, whereas disposing its
 ///     enumerators does not. The source is also released as soon as it is exhausted.
-///     Once disposed, any operation fails with <see cref="ObjectDisposedException" />.
+///     Once disposed, peeks and enumeration steps fail with <see cref="ObjectDisposedException" />, unless they fail
+///     first for another reason (invalid argument or cancelled token).
 ///   </para>
 ///   <para>
 ///     Errors of the operations are always reported through the returned tasks, never thrown by the calls
@@ -81,7 +82,8 @@ public sealed class AsyncPeekable<T> : IAsyncEnumerable<T>, IAsyncDisposable
   /// <param name="source">Elements to enumerate, <c>null</c> is treated as empty</param>
   /// <param name="cancellationToken">
   ///   Token given to the enumerator of <paramref name="source" />. It is the only token that can cancel a read pending
-  ///   on the source.
+  ///   on the source: to be able to interrupt a read blocked on the source (e.g. on an empty channel), pass the token
+  ///   here rather than to the enumerations.
   /// </param>
   public AsyncPeekable(IAsyncEnumerable<T>? source,
                        CancellationToken    cancellationToken = default)
@@ -133,9 +135,11 @@ public sealed class AsyncPeekable<T> : IAsyncEnumerable<T>, IAsyncDisposable
   ///   Disposing it does not release the source.
   /// </remarks>
   /// <param name="cancellationToken">
-  ///   Token checked before each step of this enumeration. Its cancellation stops this enumeration only: it is not
-  ///   given to the source, which only observes the token given at construction. As a consequence, it does not interrupt
-  ///   a read pending on the source: its cancellation is only observed at the next step.
+  ///   Token checked before each step and peek of this enumeration. Its cancellation stops this enumeration only: it is
+  ///   not given to the source, which only observes the token given at construction. As a consequence, it does not
+  ///   interrupt a read pending on the source: its cancellation is only observed at the next step.
+  ///   To be able to interrupt a read blocked on the source (e.g. on an empty channel), pass the token at construction
+  ///   instead.
   /// </param>
   /// <returns>A peekable enumerator over the remaining elements</returns>
   public AsyncPeekableEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
@@ -318,9 +322,14 @@ public sealed class AsyncPeekable<T> : IAsyncEnumerable<T>, IAsyncDisposable
     error?.Throw();
   }
 
-  // Record an error of the source, which is not read anymore
+  // Record an error of the source, which is not read anymore. Ignored once disposed.
   private void RecordSourceError(Exception ex)
   {
+    if (buffer_ is null)
+    {
+      return;
+    }
+
     failed_ = true;
     error_  = ExceptionDispatchInfo.Capture(ex);
   }
@@ -336,7 +345,6 @@ public sealed class AsyncPeekable<T> : IAsyncEnumerable<T>, IAsyncDisposable
       if (!moveNext.TryGetSync(out var hasNext))
       {
         return Core(moveNext,
-                    buffer,
                     count);
       }
 
@@ -351,14 +359,16 @@ public sealed class AsyncPeekable<T> : IAsyncEnumerable<T>, IAsyncDisposable
     return new ValueTask<int>(Math.Min(buffer.Count,
                                        count));
 
-    // buffer and count are passed explicitly: capturing locals in an async local function would allocate a closure
-    // on every call, even when completing synchronously
+    // count is passed explicitly: capturing locals in an async local function would allocate a closure on every
+    // call, even when completing synchronously.
+    // Buffer is read again after each await, to fail with ObjectDisposedException if disposed meanwhile (which is
+    // not supported, as there must be at most one pending operation)
     async ValueTask<int> Core(ValueTask<bool> pending,
-                              Queue<T>        buffer,
                               int             count)
     {
       while (await pending.ConfigureAwait(false))
       {
+        var buffer = Buffer;
         buffer.Enqueue(enumerator_!.Current);
         if (buffer.Count >= count)
         {
@@ -368,7 +378,7 @@ public sealed class AsyncPeekable<T> : IAsyncEnumerable<T>, IAsyncDisposable
         pending = MoveSourceAsync();
       }
 
-      return Math.Min(buffer.Count,
+      return Math.Min(Buffer.Count,
                       count);
     }
   }
@@ -424,7 +434,13 @@ public sealed class AsyncPeekable<T> : IAsyncEnumerable<T>, IAsyncDisposable
   // Never fails: an error of the disposal is recorded as an error of the source.
   private ValueTask<bool> ReleaseSourceAsync()
   {
-    var enumerator = enumerator_!;
+    var enumerator = enumerator_;
+    if (enumerator is null)
+    {
+      // Already released by a disposal during the pending read
+      return new ValueTask<bool>(false);
+    }
+
     enumerator_ = null;
 
     try
@@ -521,16 +537,25 @@ public sealed class AsyncPeekableEnumerator<T> : IAsyncEnumerator<T>
     => new();
 
   /// <inheritdoc cref="AsyncPeekable{T}.PeekAsync()" />
+  /// <remarks>Cancelled if the token of this enumeration is cancelled, as <see cref="MoveNextAsync" />.</remarks>
   public ValueTask<T> PeekAsync()
-    => peekable_.PeekAsync();
+    => cancellationToken_.IsCancellationRequested
+         ? ValueTaskExt.FromCanceled<T>(cancellationToken_)
+         : peekable_.PeekAsync();
 
   /// <inheritdoc cref="AsyncPeekable{T}.PeekAsync(int)" />
+  /// <remarks>Cancelled if the token of this enumeration is cancelled, as <see cref="MoveNextAsync" />.</remarks>
   public ValueTask<T[]> PeekAsync(int count)
-    => peekable_.PeekAsync(count);
+    => cancellationToken_.IsCancellationRequested
+         ? ValueTaskExt.FromCanceled<T[]>(cancellationToken_)
+         : peekable_.PeekAsync(count);
 
   /// <inheritdoc cref="AsyncPeekable{T}.TryPeekAsync()" />
+  /// <remarks>Cancelled if the token of this enumeration is cancelled, as <see cref="MoveNextAsync" />.</remarks>
   public ValueTask<(bool Success, T Value)> TryPeekAsync()
-    => peekable_.TryPeekAsync();
+    => cancellationToken_.IsCancellationRequested
+         ? ValueTaskExt.FromCanceled<(bool Success, T Value)>(cancellationToken_)
+         : peekable_.TryPeekAsync();
 
   private bool SetCurrent((bool Success, T Value) taken)
   {
